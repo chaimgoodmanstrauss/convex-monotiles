@@ -124,7 +124,131 @@ export function makeES(key, P0) {
     });
     return {lat: {t1, t2}, tiles, els};
   }
-  return {key, dof, shape, thetaOf, snap, drag, build, describe: D.describe};
+  // ---- dragging with the symmetry group held fixed in the plane (lattice vectors and the cell's isometries, hence its
+  // rotation centers and mirror/glide lines). The group is a hard constraint: only the tile's vertices move, and only
+  // as far as the fixed group allows (see dragFixed).
+  const gvec = C => [C.lat.t1.x, C.lat.t1.y, C.lat.t2.x, C.lat.t2.y, ...C.els.flatMap(e => [...e.L, e.t.x, e.t.y])];
+  const vvec = C => C.tiles[0].poly.flatMap(v => [v.x, v.y]);
+  const evalT = th => { const P = shape(th).P, C = build(P); return {P, v: vvec(C), g: gvec(C)}; };
+  const group = P => gvec(build(P));
+  function jac(th) {
+    const e0 = evalT(th), h = 1e-7;
+    const cols = th.map((_, k) => { const t = th.slice(); t[k] += h; const e = evalT(t);
+      return {v: e.v.map((x, j) => (x - e0.v[j]) / h), g: e.g.map((x, j) => (x - e0.g[j]) / h)}; });
+    return {e0, cols};
+  }
+  // pseudo-inverse solve of the symmetric system M x = b, ignoring directions with eigenvalue < rel·max
+  const pinv = (M, b, rel) => { const E = symEig(M), lmax = Math.max(...E.vals, 1e-300), x = new Array(b.length).fill(0);
+    E.vecs.forEach((ev, k) => { if (E.vals[k] > rel * lmax) { const c = dot(ev, b) / E.vals[k]; ev.forEach((v, a) => { x[a] += c * v; }); } });
+    return {x, E, lmax}; };
+  const gerrOf = (e, G0) => Math.hypot(...e.g.map((x, j) => x - G0[j]));
+  // Newton on the group alone (min-norm steps) until it is exactly G0 again; null if it won't converge
+  function correct(th, G0) {
+    for (let it = 0; it < 12; it++) {
+      const {e0, cols} = jac(th); if (gerrOf(e0, G0) < 1e-12) return th;
+      const m = th.length, A = Array.from({length: m}, (_, a) => Array.from({length: m}, (_, b) => dot(cols[a].g, cols[b].g)));
+      const dg = e0.g.map((x, j) => G0[j] - x), {x} = pinv(A, cols.map(c => dot(c.g, dg)), 1e-9);
+      th = th.map((v, k) => v + x[k]);
+      if (!th.every(Number.isFinite)) return null;
+    }
+    return gerrOf(evalT(th), G0) < 1e-9 ? th : null;
+  }
+  // i: index into the marked tile (cell.tiles[0].poly); q: target in cell coordinates; G0: group to hold (from group()).
+  // Predictor–corrector: step within the null space of the group's Jacobian toward the target (others weighted mu),
+  // limited in size, then correct back onto the fixed group; stop when the vertex gets no closer.
+  function dragFixed(P, i, q, G0, mu = 1e-3) {
+    let th = correct(thetaOf(P), G0); if (!th) return shape(thetaOf(P));
+    const v0 = evalT(th).v, verr = e => Math.hypot(e.v[2*i] - q[0], e.v[2*i+1] - q[1]);
+    let cur = evalT(th), maxStep = 0.01;
+    for (let step = 0; step < 60 && verr(cur) > 1e-10; step++) {
+      const {e0, cols} = jac(th), m = th.length;
+      const A = Array.from({length: m}, (_, a) => Array.from({length: m}, (_, b) => dot(cols[a].g, cols[b].g)));
+      const {vals, vecs} = symEig(A), top = Math.max(...vals, 1e-300), N = vecs.filter((_, k) => vals[k] < 1e-9 * top), d = N.length;
+      if (!d) break;
+      const rows = [], rhs = [];
+      for (let j = 0; j < n; j++) for (let c = 0; c < 2; c++) {
+        const w = j === i ? 1 : mu, jr = cols.map(col => col.v[2*j + c]);
+        rows.push(N.map(nv => w * dot(jr, nv))); rhs.push(w * ((j === i ? q[c] : v0[2*j + c]) - e0.v[2*j + c]));
+      }
+      const M = Array.from({length: d}, (_, a) => Array.from({length: d}, (_, b) => rows.reduce((s, r) => s + r[a] * r[b], 0)));
+      const cf = pinv(M, Array.from({length: d}, (_, a) => rows.reduce((s, r, x) => s + r[a] * rhs[x], 0)), 1e-6).x;
+      const dth = Array.from({length: m}, (_, k) => N.reduce((s, nv, a) => s + cf[a] * nv[k], 0));
+      const mv = Math.hypot(dot(cols.map(c => c.v[2*i]), dth), dot(cols.map(c => c.v[2*i+1]), dth));
+      if (mv < 1e-12) break;
+      const f = Math.min(1, maxStep / mv), t2 = correct(th.map((v, k) => v + f * dth[k]), G0), e2 = t2 && evalT(t2);
+      if (e2 && e2.v.every(Number.isFinite) && verr(e2) < verr(cur) - 1e-13) { th = t2; cur = e2; }
+      else if ((maxStep /= 4) < 1e-6) break;
+    }
+    return shape(th);
+  }
+  // for each vertex of the marked tile: the direction it can move while changing the group least. With vertex velocity
+  // Jv·dθ = d, the least group change |Jg·dθ|² (+ a tiny ε|dθ|²) is dᵀ S⁻¹ d with S = Jv (JgᵀJg + εI)⁻¹ Jvᵀ, so the
+  // freest direction is S's top eigenvector. ratio = λ2/λ1 (near 1: about equally free both ways).
+  function freeDirs(P) {
+    const th = thetaOf(P), m = th.length, {cols} = jac(th);
+    const M = Array.from({length: m}, (_, a) => Array.from({length: m}, (_, b) => dot(cols[a].g, cols[b].g)));
+    const tr = M.reduce((s, r, k) => s + r[k], 0) / m, eps = 1e-6 * (tr || 1);
+    M.forEach((r, k) => { r[k] += eps; });
+    return Array.from({length: n}, (_, i) => {
+      const X = [0, 1].map(c => gauss(M, cols.map(col => col.v[2*i + c])));
+      const S = [0, 1].map(a => [0, 1].map(b => cols.reduce((s, col, k) => s + col.v[2*i + a] * X[b][k], 0)));
+      const p = (S[0][0] + S[1][1]) / 2, d = Math.hypot((S[0][0] - S[1][1]) / 2, (S[0][1] + S[1][0]) / 2);
+      const l1 = p + d, l2 = p - d, ang = 0.5 * Math.atan2(S[0][1] + S[1][0], S[0][0] - S[1][1]);
+      // free1/free2 ≈ 1 when that direction leaves the group exactly fixed, ≪ 1 when it must change it
+      const jv = cols.reduce((s, col) => s + col.v[2*i] ** 2 + col.v[2*i + 1] ** 2, 0) || 1;
+      return {dx: Math.cos(ang), dy: Math.sin(ang), ratio: l1 > 0 ? Math.max(0, l2) / l1 : 1,
+              free1: l1 * eps / jv, free2: Math.max(0, l2) * eps / jv};
+    });
+  }
+  // how far the vertices can move with the group held fixed: largest |Jv·N| / |Jv| over the null space N of the
+  // group's Jacobian (≈ 0: rigid — no vertex can move without changing the group)
+  function fixedFreedom(P) {
+    const th = thetaOf(P), m = th.length, {cols} = jac(th);
+    const A = Array.from({length: m}, (_, a) => Array.from({length: m}, (_, b) => dot(cols[a].g, cols[b].g)));
+    const {vals, vecs} = symEig(A), top = Math.max(...vals, 1e-300), N = vecs.filter((_, k) => vals[k] < 1e-9 * top);
+    const jv = Math.sqrt(cols.reduce((s, c) => s + dot(c.v, c.v), 0) / m) || 1;
+    return Math.max(0, ...N.map(nv => Math.hypot(...Array.from({length: 2 * n}, (_, r) => cols.reduce((s, c, k) => s + c.v[r] * nv[k], 0))))) / jv;
+  }
+  // ---- rigid types (no motion with the group fixed): hold one rotation center fixed instead, and let the rest of
+  // the group (lattice etc.) change as little as possible. gvec layout: t1, t2, then per isometry L (4), t (2).
+  // spec {k, I, J}: the rotation els[k] followed by translation I·t1 + J·t2; its center c solves (1 − L) c = t'.
+  const centerOf = (g, {k, I, J}) => {
+    const o = 4 + 6 * k, [a, b, c, d] = g.slice(o, o + 4), tx = g[o + 4] + I * g[0] + J * g[2], ty = g[o + 5] + I * g[1] + J * g[3];
+    const A = 1 - a, B = -b, C = -c, Dd = 1 - d, det = A * Dd - B * C;
+    return [(Dd * tx - B * ty) / det, (A * ty - C * tx) / det];
+  };
+  // the rotation center nearest the marked tile's centroid
+  function pickCenter(P) {
+    const C = build(P), g = gvec(C), poly = C.tiles[0].poly;
+    const cx = poly.reduce((s, v) => s + v.x, 0) / n, cy = poly.reduce((s, v) => s + v.y, 0) / n;
+    let best = null, bd = Infinity;
+    C.els.forEach((e, k) => {
+      const [a, b, c, d] = e.L; if (a * d - b * c < 0 || a + d > 2 - 1e-9) return; // rotations only
+      for (let I = -3; I <= 3; I++) for (let J = -3; J <= 3; J++) {
+        const ctr = centerOf(g, {k, I, J}), dd = Math.hypot(ctr[0] - cx, ctr[1] - cy);
+        if (dd < bd) { bd = dd; best = {k, I, J, c0: ctr}; }
+      }
+    });
+    return best;
+  }
+  function dragRelaxed(P, i, q, G0, spec, wc = 30, wg = 0.003, mu = 1e-5) {
+    let th = thetaOf(P); const m = th.length, v0 = evalT(th).v;
+    const res = t => { const e = evalT(t), r = [e.v[2*i] - q[0], e.v[2*i+1] - q[1]];
+      if (spec) { const c = centerOf(e.g, spec); r.push(wc * (c[0] - spec.c0[0]), wc * (c[1] - spec.c0[1])); }
+      for (let j = 0; j < G0.length; j++) r.push(wg * (e.g[j] - G0[j]));
+      for (let j = 0; j < n; j++) if (j !== i) r.push(mu * (e.v[2*j] - v0[2*j]), mu * (e.v[2*j+1] - v0[2*j+1]));
+      return r; };
+    let r = res(th), lam = 1e-6;
+    for (let it = 0; it < 15; it++) {
+      const J = Array.from({length: m}, (_, k) => { const t = th.slice(); t[k] += 1e-7; return res(t).map((v, j) => (v - r[j]) / 1e-7); });
+      const M = J.map((a, x) => J.map((b, y) => dot(a, b) + (x === y ? lam : 0))), gr = J.map(a => -dot(a, r));
+      const t2 = th.map((v, k) => v + gauss(M, gr)[k]), r2 = res(t2);
+      if (r2.every(Number.isFinite) && dot(r2, r2) < dot(r, r)) { th = t2; r = r2; lam = Math.max(lam / 3, 1e-12); } else lam *= 10;
+      if (dot(r, r) < 1e-24) break;
+    }
+    return shape(th);
+  }
+  return {key, dof, shape, thetaOf, snap, drag, build, group, dragFixed, dragRelaxed, pickCenter, freeDirs, fixedFreedom, describe: D.describe};
 }
 
 // total overlap area of a cell's tiles with each other and their lattice translates, relative to one tile's area
@@ -149,6 +273,24 @@ export function cellOverlap(cell) {
   // a gap shows up as the cell being too large: compare cell area with the tiles' total area
   const det = Math.abs(lat.t1.x * lat.t2.y - lat.t1.y * lat.t2.x);
   return (e + Math.abs(det - N * area)) / area;
+}
+
+// eigen-decomposition of a symmetric matrix (cyclic Jacobi); vecs[k] is the eigenvector for vals[k]
+function symEig(S) {
+  const n = S.length, A = S.map(r => r.slice()), V = Array.from({length: n}, (_, i) => Array.from({length: n}, (_, j) => +(i === j)));
+  for (let sweep = 0; sweep < 60; sweep++) {
+    let off = 0; for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) off += A[p][q] ** 2;
+    if (off < 1e-30 * (A.reduce((s, r, i) => s + r[i] ** 2, 0) || 1)) break;
+    for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) {
+      if (Math.abs(A[p][q]) < 1e-300) continue;
+      const th = (A[q][q] - A[p][p]) / (2 * A[p][q]), t = Math.sign(th || 1) / (Math.abs(th) + Math.hypot(th, 1));
+      const c = 1 / Math.hypot(t, 1), s = t * c;
+      for (let k = 0; k < n; k++) { const a = A[k][p], b = A[k][q]; A[k][p] = c * a - s * b; A[k][q] = s * a + c * b; }
+      for (let k = 0; k < n; k++) { const a = A[p][k], b = A[q][k]; A[p][k] = c * a - s * b; A[q][k] = s * a + c * b; }
+      for (let k = 0; k < n; k++) { const a = V[k][p], b = V[k][q]; V[k][p] = c * a - s * b; V[k][q] = s * a + c * b; }
+    }
+  }
+  return {vals: A.map((r, i) => r[i]), vecs: Array.from({length: n}, (_, k) => V.map(r => r[k]))};
 }
 
 function gauss(M, b) {

@@ -31,7 +31,7 @@
   "./families.js": "./families.js?v=b8bc6b25",
   "./solutions.js": "./solutions.js?v=59ab1ed5",
   "./tiler.js": "./tiler.js?v=08bf4ed3",
-  "./edgesym.js": "./edgesym.js?v=09ffb3fd",
+  "./edgesym.js": "./edgesym.js?v=dbb666da",
   "./edgesym-data.js": "./edgesym-data.js?v=a9dd4a4b"
 }}
 </script>
@@ -125,7 +125,8 @@ function quadCell() {
           tiles: [{orbit: 0, poly: [A, B, C, D]}, {orbit: 0, poly: [A, B, C, D].map(half)}]};
 }
 const direct = () => fam.key === 'tri' || fam.key === 'quad';
-function rebuild() { cell = fam.key === 'tri' ? triCell() : fam.key === 'quad' ? quadCell() : es ? es.build(P) : buildCell(cfg, polyOf(P), x); }
+let tics = null, heldGroup = null, heldCenter = null; // free-direction tics (recomputed lazily); group held fixed during a vertex drag
+function rebuild() { tics = null; cell = fam.key === 'tri' ? triCell() : fam.key === 'quad' ? quadCell() : es ? es.build(P) : buildCell(cfg, polyOf(P), x); }
 
 // ---- view transform: screen = s * R(phi) * world + (ox, oy)
 const toScreen = p => { const c = Math.cos(view.phi), s = Math.sin(view.phi); return {x: view.s * (c * p.x - s * p.y) + view.ox, y: view.s * (s * p.x + c * p.y) + view.oy}; };
@@ -168,6 +169,22 @@ function draw() {
   ctx.fillStyle = shade(COLORS[0], 0.72); ctx.fill();
   ctx.strokeStyle = INK; ctx.lineWidth = 5; ctx.stroke();
   drawSymmetries();
+  // edge-symmetry mode: a tic through each vertex along the direction it can move while disturbing the symmetry least
+  if (draggable && es) {
+    if (!tics) tics = es.freeDirs(P);
+    ctx.strokeStyle = '#8a8a8a'; ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+    sp.forEach((v, i) => {
+      const t = tics[i];
+      if (t.ratio > 0.95 && t.free1 < 1e-3) return; // no preferred direction: vertex pinned (e.g. at a rotation center)
+      if (t.free2 > 1e-3 && t.ratio > 0.05) { // two degrees of freedom: translucent gray disk behind the vertex
+        const s = toScreen(v); ctx.beginPath(); ctx.arc(s.x, s.y, 15, 0, 2 * Math.PI);
+        ctx.fillStyle = 'rgba(138,138,138,0.45)'; ctx.fill(); return;
+      }
+      const s = toScreen(v), a = Math.atan2(t.dy, t.dx) + view.phi, L = 24;
+      ctx.beginPath(); ctx.moveTo(s.x - L * Math.cos(a), s.y - L * Math.sin(a)); ctx.lineTo(s.x + L * Math.cos(a), s.y + L * Math.sin(a)); ctx.stroke();
+    });
+    ctx.lineCap = 'butt'; ctx.strokeStyle = INK;
+  }
   if (draggable) sp.forEach(v => {
     const s = toScreen(v);
     ctx.beginPath(); ctx.arc(s.x, s.y, 6, 0, 2 * Math.PI);
@@ -280,13 +297,25 @@ cv.addEventListener('pointerdown', e => {
   if (!cell) return;
   const p = pos(e); drag = pick(p);
   if (drag < 0) { panFrom = p; cv.style.cursor = 'grabbing'; }
+  else if (es) { // hold the whole group fixed; for rigid types (no motion possible that way) hold one rotation center
+    heldGroup = es.group(P); heldCenter = es.fixedFreedom(P) < 1e-4 ? es.pickCenter(P) : null;
+  }
   cv.setPointerCapture(e.pointerId);
 });
 cv.addEventListener('pointermove', e => {
   if (!cell) return;
   const p = pos(e);
   if (panFrom) { view.ox += p.x - panFrom.x; view.oy += p.y - panFrom.y; panFrom = p; draw(); return; }
-  if (drag < 0) { cv.style.cursor = 'grab'; return; }
+  if (drag < 0) { cv.style.cursor = pick(p) >= 0 ? 'default' : 'grab'; return; }
+  if (es) { // edge-symmetry mode: the view and the symmetry group (or, for rigid types, one rotation center) stay put
+    const v = cell.tiles[0].poly[drag], pw = toWorld(p);
+    for (let t = 1, it = 0; it < 6; it++, t /= 2) {
+      const qt = [v.x + t * (pw.x - v.x), v.y + t * (pw.y - v.y)];
+      const Pt = (heldCenter ? es.dragRelaxed(P, drag, qt, heldGroup, heldCenter) : es.dragFixed(P, drag, qt, heldGroup)).P;
+      if (tileOK(Pt) && cellOverlap(es.build(Pt)) < 1e-8) { P = Pt; rebuild(); draw(); break; }
+    }
+    return;
+  }
   // pointer in the tile's own frame: poly = R * P + t
   const poly = cell.tiles[0].poly, pw = toWorld(p);
   const ang = Math.atan2(poly[1].y - poly[0].y, poly[1].x - poly[0].x) - Math.atan2(P[3] - P[1], P[2] - P[0]);
@@ -312,7 +341,15 @@ cv.addEventListener('pointermove', e => {
   view.ox = qx - (ar * wx - ai * wy); view.oy = qy - (ai * wx + ar * wy);
   draw();
 });
-const endDrag = () => { drag = -1; if (panFrom) { panFrom = null; cv.style.cursor = 'grab'; } };
+const endDrag = () => { drag = -1; heldGroup = heldCenter = null; if (panFrom) { panFrom = null; cv.style.cursor = 'grab'; } };
+// mouse wheel / trackpad pinch: zoom the canvas about the pointer (preventDefault keeps the browser from zooming)
+cv.addEventListener('wheel', e => {
+  if (!cell) return;
+  e.preventDefault();
+  const p = pos(e), f = Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.002));
+  view.ox = p.x - f * (p.x - view.ox); view.oy = p.y - f * (p.y - view.oy); view.s *= f;
+  draw();
+}, {passive: false});
 cv.addEventListener('pointerup', endDrag); cv.addEventListener('pointercancel', endDrag);
 // Cmd-Option-C: copy the current state (type, constraint mode, vertices, tiling params, view) to the clipboard
 addEventListener('keydown', e => {
