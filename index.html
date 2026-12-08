@@ -31,7 +31,7 @@
   "./families.js": "./families.js?v=b8bc6b25",
   "./solutions.js": "./solutions.js?v=59ab1ed5",
   "./tiler.js": "./tiler.js?v=08bf4ed3",
-  "./edgesym.js": "./edgesym.js?v=dbb666da",
+  "./edgesym.js": "./edgesym.js?v=53e4c101",
   "./edgesym-data.js": "./edgesym-data.js?v=a9dd4a4b"
 }}
 </script>
@@ -125,6 +125,17 @@ function quadCell() {
           tiles: [{orbit: 0, poly: [A, B, C, D]}, {orbit: 0, poly: [A, B, C, D].map(half)}]};
 }
 const direct = () => fam.key === 'tri' || fam.key === 'quad';
+// Triangle/quadrilateral drag: move vertex i by as much of d as keeps the translation unit's area and the rotation
+// centers fixed. Quadrilateral: moving alternate vertices by +d and -d keeps both diagonals (the lattice) and all edge
+// midpoints (the centers), so nothing but the tile moves. Triangle: its vertices are rotation centers themselves, so
+// not all centers can stay; the vertex slides parallel to the opposite side, keeping every center on that side's line.
+function dragDirect(P, i, d) {
+  if (fam.key === 'quad') return P.map((v, k) => v + ((k >> 1) % 2 === i % 2 ? 1 : -1) * d[k % 2]);
+  const b = (i + 1) % 3, c = (i + 2) % 3, ux = P[2*c] - P[2*b], uy = P[2*c+1] - P[2*b+1];
+  const f = (d[0] * ux + d[1] * uy) / (ux * ux + uy * uy), Q = P.slice();
+  Q[2*i] += f * ux; Q[2*i+1] += f * uy;
+  return Q;
+}
 let tics = null, heldGroup = null, heldCenter = null; // free-direction tics (recomputed lazily); group held fixed during a vertex drag
 function rebuild() { tics = null; cell = fam.key === 'tri' ? triCell() : fam.key === 'quad' ? quadCell() : es ? es.build(P) : buildCell(cfg, polyOf(P), x); }
 
@@ -171,11 +182,11 @@ function draw() {
   drawSymmetries();
   // edge-symmetry mode: a tic through each vertex along the direction it can move while disturbing the symmetry least
   if (draggable && es) {
-    if (!tics) tics = es.freeDirs(P);
+    if (!tics) { tics = es.freeDirs(P); tics.rigid = es.fixedFreedom(P) < 1e-4; }
     ctx.strokeStyle = '#8a8a8a'; ctx.lineWidth = 2.5; ctx.lineCap = 'round';
     sp.forEach((v, i) => {
       const t = tics[i];
-      if (t.ratio > 0.95 && t.free1 < 1e-3) return; // no preferred direction: vertex pinned (e.g. at a rotation center)
+      if (!tics.rigid && t.free1 < 1e-3) return; // others can move but this vertex can't: pinned (e.g. at a rotation center)
       if (t.free2 > 1e-3 && t.ratio > 0.05) { // two degrees of freedom: translucent gray disk behind the vertex
         const s = toScreen(v); ctx.beginPath(); ctx.arc(s.x, s.y, 15, 0, 2 * Math.PI);
         ctx.fillStyle = 'rgba(138,138,138,0.45)'; ctx.fill(); return;
@@ -269,7 +280,6 @@ function tryMove(i, qTile) {
   for (let t = 1, it = 0; it < 6; it++, t /= 2) {
     const Pt = t === 1 ? Pn : project(fam, P.map((v, k) => v + t * (Pn[k] - v)));
     if (!tileOK(Pt)) continue;
-    if (direct()) return {P: Pt, x};
     const Pm = polyOf(Pt), s = solveContacts(cfg, Pm, x, contacts, 30);
     if (s.r < 1e-9 && energy(cfg, Pm, s.x, true) < 1e-8) return {P: Pt, x: s.x};
   }
@@ -313,6 +323,14 @@ cv.addEventListener('pointermove', e => {
       const qt = [v.x + t * (pw.x - v.x), v.y + t * (pw.y - v.y)];
       const Pt = (heldCenter ? es.dragRelaxed(P, drag, qt, heldGroup, heldCenter) : es.dragFixed(P, drag, qt, heldGroup)).P;
       if (tileOK(Pt) && cellOverlap(es.build(Pt)) < 1e-8) { P = Pt; rebuild(); draw(); break; }
+    }
+    return;
+  }
+  if (direct()) { // triangles and quadrilaterals: the view stays put too
+    const v = cell.tiles[0].poly[drag], pw = toWorld(p);
+    for (let t = 1, it = 0; it < 6; it++, t /= 2) {
+      const Pt = dragDirect(P, drag, [t * (pw.x - v.x), t * (pw.y - v.y)]);
+      if (tileOK(Pt)) { P = Pt; rebuild(); draw(); break; }
     }
     return;
   }
@@ -371,5 +389,6 @@ addEventListener('resize', resize);
 resize();
 choose(lastKey[5]);
 </script>
+<script src="https://chaimgoodmanstrauss.com/gallery-button.js" defer></script>
 </body>
 </html>

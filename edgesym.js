@@ -3,6 +3,8 @@
 // directly: angles = g0 + Na·u (affine), sides = Bs·w made to close up by a linear projection (closure is linear in the
 // sides once the angles are fixed). The tile is then laid down by turtle, and the cell is built by gluing tiles corner
 // to corner along shared edge rays — no projection onto a constraint manifold, no tiling solver.
+// The translation unit's area is held constant too. The unit is always the same number of tiles, so this fixes the
+// tile's area: shape() scales the closed-up sides to that area, so every member of the space has it exactly.
 import {EDGESYM} from './edgesym-data.js';
 import {overlapArea, triangulate, reduceBasis} from './tiler.js';
 export {EDGESYM};
@@ -34,6 +36,10 @@ const anglesOf = P => { const n = P.length / 2; return Array.from({length: n}, (
 }); };
 const sidesOf = P => { const n = P.length / 2; return Array.from({length: n}, (_, i) => { const j = (i + 1) % n; return Math.hypot(P[2*j] - P[2*i], P[2*j+1] - P[2*i+1]); }); };
 
+const areaOf = P => { const n = P.length / 2; let a = 0;
+  for (let i = 0; i < n; i++) { const j = (i + 1) % n; a += P[2*i] * P[2*j+1] - P[2*j] * P[2*i+1]; }
+  return a / 2; };
+
 export function makeES(key, P0) {
   const D = EDGESYM[key], n = D.n;
   const Aa = D.angles.map(r => r.slice(0, n)), ba = D.angles.map(r => r[n] * PI);
@@ -43,7 +49,8 @@ export function makeES(key, P0) {
     const res = Aa.map((r, i) => ba[i] - dot(r, g0)), G = Aa.map(r => Aa.map(q => dot(r, q)));
     const y = gauss(G, res); g0 = g0.map((v, k) => v + Aa.reduce((s, r, i) => s + r[k] * y[i], 0)); }
   const Na = nullBasis(Aa, n), Bs = nullBasis(D.sides, n), da = Na.length, ds = Bs.length;
-  const dof = da + ds - 2 - 1;
+  const dof = da + ds - 2 - 1; // closure takes 2, constant area takes 1
+  const tileArea = areaOf(P0); // unit area / number of tiles in the unit (D.cell.length)
 
   const angles = u => g0.map((v, i) => v + Na.reduce((s, b, k) => s + b[i] * u[k], 0));
   // theta = [u (da), w (ds), x0, y0, heading of side 0]
@@ -68,9 +75,13 @@ export function makeES(key, P0) {
     const {g, h} = heads(u, rot);
     const K = ds === 2 ? [] : rowBasis([h.map(Math.cos), h.map(Math.sin)].map(c => Bs.map(b => dot(c, b))));
     let wc = w.slice(); for (const k of K) { const c = dot(wc, k); wc = wc.map((x, i) => x - c * k[i]); }
-    const s = Array.from({length: n}, (_, i) => Bs.reduce((t, b, k) => t + b[i] * wc[k], 0));
-    const P = [x0, y0];
-    for (let i = 0; i < n - 1; i++) P.push(P[2*i] + s[i] * Math.cos(h[i]), P[2*i+1] + s[i] * Math.sin(h[i]));
+    let s = Array.from({length: n}, (_, i) => Bs.reduce((t, b, k) => t + b[i] * wc[k], 0));
+    const lay = (x, y) => { const Q = [x, y];
+      for (let i = 0; i < n - 1; i++) Q.push(Q[2*i] + s[i] * Math.cos(h[i]), Q[2*i+1] + s[i] * Math.sin(h[i]));
+      return Q; };
+    // constant-area constraint (laid down from the origin to measure; a tile with no positive area gives NaN, rejected)
+    const f = Math.sqrt(tileArea / areaOf(lay(0, 0))); s = s.map(v => v * f);
+    const P = lay(x0, y0);
     return {P, g, s};
   }
   function thetaOf(P) {
@@ -248,7 +259,7 @@ export function makeES(key, P0) {
     }
     return shape(th);
   }
-  return {key, dof, shape, thetaOf, snap, drag, build, group, dragFixed, dragRelaxed, pickCenter, freeDirs, fixedFreedom, describe: D.describe};
+  return {key, dof, shape, thetaOf, snap, drag, build, group, dragFixed, dragRelaxed, pickCenter, freeDirs, fixedFreedom, describe: [...D.describe, 'area of translation unit = constant']};
 }
 
 // total overlap area of a cell's tiles with each other and their lattice translates, relative to one tile's area
