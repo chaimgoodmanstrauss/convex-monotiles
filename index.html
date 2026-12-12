@@ -161,26 +161,26 @@ function draw() {
   ctx.fillStyle = shade(COLORS[0], 0.72); ctx.fill();
   ctx.strokeStyle = INK; ctx.lineWidth = 5; ctx.stroke();
   // with what a drag holds fixed (the group, or for rigid types a rotation center + the lattice's orientation), each
-  // vertex can move along one line (a tic), any way (a disk), or not at all; the drag allows exactly that
+  // vertex can move along one line (a bar under its handle), any way (a larger handle), or not at all (a filled
+  // handle); the drag allows exactly that
   if (draggable && es) {
     if (!tics) { const H = held || es.holdOf(P); tics = es.motion(P, H); tics.H = H; }
-    ctx.strokeStyle = '#8a8a8a'; ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+    ctx.lineCap = 'round';
     sp.forEach((v, i) => {
       const t = tics[i];
-      if (t.rank === 0) return; // pinned (e.g. at a rotation center)
-      if (t.rank === 2) { // two degrees of freedom: translucent gray disk behind the vertex
-        const s = toScreen(v); ctx.beginPath(); ctx.arc(s.x, s.y, 15, 0, 2 * Math.PI);
-        ctx.fillStyle = 'rgba(138,138,138,0.45)'; ctx.fill(); return;
-      }
-      const s = toScreen(v), a = Math.atan2(t.dy, t.dx) + view.phi, L = 24;
-      ctx.beginPath(); ctx.moveTo(s.x - L * Math.cos(a), s.y - L * Math.sin(a)); ctx.lineTo(s.x + L * Math.cos(a), s.y + L * Math.sin(a)); ctx.stroke();
+      if (t.rank !== 1) return; // pinned or free both ways: shown by the handle itself
+      // one free direction: a short stubby bar in the vertex handle's look (white, 2px ink outline), under the handle
+      const s = toScreen(v), a = Math.atan2(t.dy, t.dx) + view.phi, L = 13;
+      ctx.beginPath(); ctx.moveTo(s.x - L * Math.cos(a), s.y - L * Math.sin(a)); ctx.lineTo(s.x + L * Math.cos(a), s.y + L * Math.sin(a));
+      ctx.strokeStyle = INK; ctx.lineWidth = 8; ctx.stroke();
+      ctx.strokeStyle = '#f7f9f4'; ctx.lineWidth = 4; ctx.stroke();
     });
     ctx.lineCap = 'butt'; ctx.strokeStyle = INK;
   }
-  if (draggable) sp.forEach(v => {
-    const s = toScreen(v);
-    ctx.beginPath(); ctx.arc(s.x, s.y, 6, 0, 2 * Math.PI);
-    ctx.fillStyle = '#f7f9f4'; ctx.fill(); ctx.lineWidth = 2; ctx.stroke();
+  if (draggable) sp.forEach((v, i) => {
+    const s = toScreen(v), rank = es && tics ? tics[i].rank : 1;
+    ctx.beginPath(); ctx.arc(s.x, s.y, rank === 2 ? 8.5 : 6, 0, 2 * Math.PI);
+    ctx.fillStyle = rank === 0 ? INK : '#f7f9f4'; ctx.fill(); ctx.lineWidth = 2; ctx.stroke();
   });
 }
 
